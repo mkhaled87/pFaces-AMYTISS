@@ -871,17 +871,30 @@ namespace amytiss{
 			pfacesTerminal::showMessage(std::string("Scheduling abstraction/synthesis jobs on the targeted devices ... "));
 		}
 
-		perDevAbstractionJobs = parallelAdvisor.distributeJob(
-			*this, AMYTISS_KERNEL_FUNC_ABSTRACT_INDEX, ndProcessRangeXU, ndProcessOffsetXU,
-			parallelProgram.m_isFixedJobDistribution, parallelProgram.m_fixedJobDistribution, true, false, false);
-
 		perDevSynthesisJobs = parallelAdvisor.distributeJob(
 			*this, AMYTISS_KERNEL_FUNC_SYNTHESIZE_INDEX, ndProcessRangeXU, ndProcessOffsetXU,
 			parallelProgram.m_isFixedJobDistribution, parallelProgram.m_fixedJobDistribution, true, false, false);
 
-		perDevCollectJobs = parallelAdvisor.distributeJob(
-			*this, AMYTISS_KERNEL_FUNC_COLLECT_INDEX, ndProcessRangeX, ndProcessOffsetX,
-			parallelProgram.m_isFixedJobDistribution, parallelProgram.m_fixedJobDistribution, true, false, false);		
+		// Derive abstract and collect jobs from the exact same X-partition as synthesize so every
+		// device consistently owns the same XU_bags and V slices across abstract -> synthesize -> collect.
+		perDevAbstractionJobs.clear();
+		perDevCollectJobs.clear();
+		for (size_t i = 0; i < perDevSynthesisJobs.size(); i++) {
+			const cl::Device& dev = perDevSynthesisJobs[i]->getDevice();
+			auto absJob = std::make_shared<pfacesDeviceExecuteJob>(dev);
+			absJob->setKernelFunctionIdx(AMYTISS_KERNEL_FUNC_ABSTRACT_INDEX, AMYTISS_KERNEL_FUNC_ABSTRACT_NUM_ARGS);
+			auto colJob = std::make_shared<pfacesDeviceExecuteJob>(dev);
+			colJob->setKernelFunctionIdx(AMYTISS_KERNEL_FUNC_COLLECT_INDEX, AMYTISS_KERNEL_FUNC_COLLECT_NUM_ARGS);
+			for (const auto& t : perDevSynthesisJobs[i]->getTasks()) {
+				absJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(t->ndRangeOffset, t->ndRangeGlobal, cl::NullRange));
+				colJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(
+					cl::NDRange(t->ndRangeOffset[0], 0, 0),
+					cl::NDRange(t->ndRangeGlobal[0], 1, 1),
+					cl::NullRange));
+			}
+			perDevAbstractionJobs.push_back(absJob);
+			perDevCollectJobs.push_back(colJob);
+		}
 
 		if (ndProcessRangeXU[0] != pfacesBigInt::getPrimitiveValue(xSpaceFlatWidth) 
 			|| ndProcessRangeXU[1] != pfacesBigInt::getPrimitiveValue(uSpaceFlatWidth)) {
@@ -930,8 +943,13 @@ namespace amytiss{
 				AMYTISS_KERNEL_FUNC_SYNTHESIZE_ARG_XU_BAG_INDEX, memReport.bufferFinalSize[0],
 				pfacesBigInt::getPrimitiveValue(uSpaceFlatWidth));
 
-			subBuffersCollectV = getSubBuffers(perDevCollectJobs, AMYTISS_KERNEL_FUNC_COLLECT_INDEX,
-				AMYTISS_KERNEL_FUNC_COLLECT_ARG_V_INDEX, memReport.bufferFinalSize[1], 1);		
+			// V has baseTypeMultiple = xSpaceFlatWidth (isRangeScalable=false), so each X-state occupies sizeof(concrete_t) bytes.
+			subBuffersCollectV.clear();
+			for (size_t i = 0; i < perDevCollectJobs.size(); i++) {
+				const size_t xOff = perDevCollectJobs[i]->getTasks()[0]->ndRangeOffset[0];
+				const size_t xCnt = perDevCollectJobs[i]->getTasks()[0]->ndRangeGlobal[0];
+				subBuffersCollectV.emplace_back(xOff * sizeof(concrete_t), xCnt * sizeof(concrete_t));
+			}
 		
 			// printing the sub-buffering report
 			if (parallelProgram.m_beVerboseLevel >= 2) {
@@ -1038,7 +1056,7 @@ namespace amytiss{
 
 
 
-		// INSTRUCTION: we put a asequecnce of synthesis job based on number of time steps
+		// INSTRUCTION: we put a sequence of synthesis jobs based on number of time steps
 		for (size_t t = 0; t < time_steps; t++){
 
 			// INSTRUCTIONS: Log on
@@ -1047,10 +1065,8 @@ namespace amytiss{
 				instrList.push_back(instrLogOn);
 			}
 
-			// the synthesis/collect jobs
+			// Stage 1: run synthesize in parallel across all active devices (all reading the previous V).
 			for (size_t i = 0; i < perDevSynthesisJobs.size(); i++) {
-
-				// a synthesize task
 				std::shared_ptr<pfacesInstruction> tmpSynthInstr = std::make_shared<pfacesInstruction>();
 				if (subBuffersSznthesizeRWBag.size() != 0) {
 					perDevSynthesisJobs[i]->setSubBufferBase(
@@ -1063,17 +1079,21 @@ namespace amytiss{
 				}
 				tmpSynthInstr->setAsDeviceExecute(perDevSynthesisJobs[i]);
 				instrList.push_back(tmpSynthInstr);
+			}
+			instrList.push_back(instrSyncPoint);
 
-				// sync
-				if (parallelProgram.countTargetDevices() > 1) {
-					instrList.push_back(instrLogOff);
-					instrList.push_back(instrSyncPoint);
-					instrList.push_back(instrLogOn);
-				}
-				
-
-				// a collect task
+			// Stage 2: run collect in parallel across all active devices (each updating its disjoint V slice).
+			for (size_t i = 0; i < perDevCollectJobs.size(); i++) {
 				std::shared_ptr<pfacesInstruction> tmpCollectInstr = std::make_shared<pfacesInstruction>();
+				if (subBuffersSznthesizeRWBag.size() != 0) {
+					perDevCollectJobs[i]->setSubBufferBase(
+						AMYTISS_KERNEL_FUNC_COLLECT_ARG_XU_BAG_INDEX,
+						subBuffersSznthesizeRWBag[i].first);
+
+					perDevCollectJobs[i]->setSubBufferSize(
+						AMYTISS_KERNEL_FUNC_COLLECT_ARG_XU_BAG_INDEX,
+						subBuffersSznthesizeRWBag[i].second);
+				}
 				if (subBuffersCollectV.size() != 0) {
 					perDevCollectJobs[i]->setSubBufferBase(
 						AMYTISS_KERNEL_FUNC_COLLECT_ARG_V_INDEX,
@@ -1085,9 +1105,25 @@ namespace amytiss{
 				}
 				tmpCollectInstr->setAsDeviceExecute(perDevCollectJobs[i]);
 				instrList.push_back(tmpCollectInstr);
+			}
+			instrList.push_back(instrSyncPoint);
 
-				// sync
-				instrList.push_back(instrSyncPoint);			
+			// In discrete multi-device mode, gather V sub-buffers and broadcast the full updated V
+			// before the next synthesis step so every device reads coherent V_t across all states.
+			if (!parallelProgram.m_useHostMemory && parallelProgram.countTargetDevices() > 1 && (t + 1 < time_steps)) {
+				auto readVInstr = std::make_shared<pfacesInstruction>();
+				readVInstr->setAsReadDeviceBuffer(std::make_shared<pfacesDeviceReadJob>(
+					dataAccessDevice, AMYTISS_KERNEL_FUNC_SYNTHESIZE_INDEX,
+					AMYTISS_KERNEL_FUNC_SYNTHESIZE_NUM_ARGS, AMYTISS_KERNEL_FUNC_SYNTHESIZE_ARG_V_INDEX));
+				instrList.push_back(readVInstr);
+				instrList.push_back(instrSyncPoint);
+
+				auto writeVInstr = std::make_shared<pfacesInstruction>();
+				writeVInstr->setAsWriteDeviceBuffer(std::make_shared<pfacesDeviceWriteJob>(
+					dataAccessDevice, AMYTISS_KERNEL_FUNC_SYNTHESIZE_INDEX,
+					AMYTISS_KERNEL_FUNC_SYNTHESIZE_NUM_ARGS, AMYTISS_KERNEL_FUNC_SYNTHESIZE_ARG_V_INDEX));
+				instrList.push_back(writeVInstr);
+				instrList.push_back(instrSyncPoint);
 			}
 
 			// INSTRUCTIOJ: log off
@@ -1154,10 +1190,41 @@ namespace amytiss{
 
 	/* providing implementation of the virtual method: configureTuneParallelProgram*/
 	void amytissKernel::configureTuneParallelProgram(pfacesParallelProgram& tuneParallelProgram, size_t targetFunctionIdx) {
-		(void)tuneParallelProgram;
-		(void)targetFunctionIdx;
+		const auto& thisMachine = tuneParallelProgram.getMachine();
+		const auto& targetDevices = tuneParallelProgram.getTargetDevicesIndicies();
+		const cl::Device& dev = tuneParallelProgram.getTargetDevices()[0];
 
-		pfacesTerminal::showInfoMessage("TODO: Implement the tuner program of AMYTISS to have better results !");
+		const size_t xWidth = pfacesBigInt::getPrimitiveValue(xSpaceFlatWidth);
+		const size_t uWidth = pfacesBigInt::getPrimitiveValue(uSpaceFlatWidth);
+		const size_t tuneX = std::min<size_t>(xWidth, 16U);
+		cl::NDRange ndRangeXU(tuneX, uWidth, 1U);
+		cl::NDRange ndRangeX(tuneX, 1U, 1U);
+		cl::NDRange ndOffset(0U, 0U, 0U);
+
+		allocateMemory(tuneParallelProgram.m_dataPool, thisMachine, targetDevices, tuneX * uWidth, true);
+
+		auto writeAll = std::make_shared<pfacesDeviceWriteJob>(dev);
+		writeAll->setKernelFunctionIdx(AMYTISS_KERNEL_FUNC_ABSTRACT_INDEX, AMYTISS_KERNEL_FUNC_ABSTRACT_NUM_ARGS);
+		tuneParallelProgram.addNetInstruction()->setAsWriteAllDeviceData(writeAll);
+
+		const size_t numArgs = getKernelFunction(targetFunctionIdx).countArguments();
+		auto tuneJob = std::make_shared<pfacesDeviceExecuteJob>(dev);
+		tuneJob->setKernelFunctionIdx(static_cast<int>(targetFunctionIdx), numArgs);
+		if (targetFunctionIdx == AMYTISS_KERNEL_FUNC_COLLECT_INDEX) {
+			tuneJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndOffset, ndRangeX, cl::NullRange));
+		} else {
+			tuneJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndOffset, ndRangeXU, cl::NullRange));
+		}
+		tuneParallelProgram.addNetInstruction()->setAsDeviceExecute(tuneJob);
+		tuneParallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+
+		tuneParallelProgram.m_Universal_globalNDRange = cl::NDRange(xWidth, uWidth, 1U);
+		tuneParallelProgram.m_Universal_offsetNDRange = ndOffset;
+		tuneParallelProgram.m_Process_globalNDRange = cl::NDRange(xWidth, uWidth, 1U);
+		tuneParallelProgram.m_Process_offsetNDRange = ndOffset;
+		tuneParallelProgram.m_isInitialized = true;
+		if (!extra_inc_dir.empty())
+			tuneParallelProgram.m_oclOptions += extra_inc_dir;
 	}
 }
 

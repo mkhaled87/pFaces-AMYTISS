@@ -111,5 +111,6 @@ collect{
 		isNewOrResident		= "false";
 		residentFuncIdx		= "1";
 		residentFuncArgIdx	= "1";
+		requiresSubBuffering	= "true";
 	}	
 }
